@@ -356,6 +356,10 @@ const AUTHOR = 'Tyler Chandross-Cohen';
 const SITE = 'Prevention of Cereulide Contamination in Infant Formula Through Enhanced Bacillus cereus Detection and Risk Assessment';
 const GROUPS = ['Abbott Nutrition', 'Mead Johnson/Reckitt', 'Perrigo', 'Kendal Nutricare', 'Others'];
 const STATES = REF.plan.map(p => p.state);
+const US = { AL: 'Alabama', AK: 'Alaska', AZ: 'Arizona', AR: 'Arkansas', CA: 'California', CO: 'Colorado', CT: 'Connecticut', DE: 'Delaware', DC: 'District of Columbia', FL: 'Florida', GA: 'Georgia', HI: 'Hawaii', ID: 'Idaho', IL: 'Illinois', IN: 'Indiana', IA: 'Iowa', KS: 'Kansas', KY: 'Kentucky', LA: 'Louisiana', ME: 'Maine', MD: 'Maryland', MA: 'Massachusetts', MI: 'Michigan', MN: 'Minnesota', MS: 'Mississippi', MO: 'Missouri', MT: 'Montana', NE: 'Nebraska', NV: 'Nevada', NH: 'New Hampshire', NJ: 'New Jersey', NM: 'New Mexico', NY: 'New York', NC: 'North Carolina', ND: 'North Dakota', OH: 'Ohio', OK: 'Oklahoma', OR: 'Oregon', PA: 'Pennsylvania', RI: 'Rhode Island', SC: 'South Carolina', SD: 'South Dakota', TN: 'Tennessee', TX: 'Texas', UT: 'Utah', VT: 'Vermont', VA: 'Virginia', WA: 'Washington', WV: 'West Virginia', WI: 'Wisconsin', WY: 'Wyoming', PR: 'Puerto Rico' };
+const US_BY_NAME = Object.fromEntries(Object.entries(US).map(([a, n]) => [n.toLowerCase(), n]));
+const stateName = v => { const t = String(v || '').trim().replace(/\.$/, ''); if (!t) return ''; return US[t.toUpperCase()] || US_BY_NAME[t.toLowerCase()] || t; }; // "IL", "il", "Illinois" -> "Illinois"
+const stateAbbr = n => (Object.entries(US).find(([, v]) => v === n) || [''])[0];
 const PROD = new Map(REF.products.map(p => [p.id, p]));
 
 /* ----- field definitions: the columns of the spreadsheet tabs ----- */
@@ -430,7 +434,8 @@ function download(name, data, type) { const a = document.createElement('a'); a.h
    Each browser keeps a copy; changes are merged row by row (rows have ids).
    ===================================================================== */
 const SY = { on: false, cfg: null, sha: null, base: null, busy: false, again: false, state: 'local', msg: '', at: null, timer: null };
-const PATH = 'infant-formula-data.json';
+let PATH = 'Data.json'; // the data file in the private repository
+const OLD_PATHS = ['infant-formula-data.json'];
 const DEFAULT_REPO = 'kovaclab/PIF_sample_data'; // the lab's private data repository (filled in on the connect form)
 const COLL = ['purchases', 'results', 'isolates'];
 const snap = d => Object.assign(Object.fromEntries(COLL.map(k => [k, new Map((d[k] || []).map(r => [r.id, JSON.stringify(r)]))])), { settings: JSON.stringify(d.settings) });
@@ -471,16 +476,25 @@ async function gh(url, o = {}) {
   return r;
 }
 async function ghPeek() { // returns the file's sha, or null when there is no data file yet
-  const r = await gh('/contents/' + PATH);
+  let r = await gh('/contents/' + PATH);
+  if (r.status === 404) for (const p of OLD_PATHS) { const q = await gh('/contents/' + p); if (q.ok) { PATH = p; r = q; break; } }
   if (r.status === 404) { const q = await gh(''); if (q.status === 404) throw Object.assign(new Error(`Repository ${SY.cfg.owner}/${SY.cfg.repo} was not found, or the token has no access to it.`), { auth: true }); return null; }
   if (!r.ok) throw new Error('GitHub error ' + r.status); return (await r.json()).sha;
 }
 async function ghRead() {
-  const r = await gh('/contents/' + PATH); if (r.status === 404) return { data: null, sha: null };
+  let r = await gh('/contents/' + PATH);
+  if (r.status === 404) for (const p of OLD_PATHS) { const q = await gh('/contents/' + p); if (q.ok) { PATH = p; r = q; break; } }
+  if (r.status === 404) { // no data file - or the token can see the repository but not its files
+    const root = await gh('/contents/');
+    if (root.status === 404) throw Object.assign(new Error(`The token can see ${SY.cfg.owner}/${SY.cfg.repo} but not the files in it. Edit the token on GitHub (Settings → Developer settings → Fine-grained tokens) and set Repository permissions → Contents to "Read and write".`), { auth: true });
+    if (root.ok) { const names = (await root.json()).map(x => x.name).filter(n => /\.json$/i.test(n)); if (names.length) throw Object.assign(new Error(`The data file must be called Data.json or infant-formula-data.json; this repository has ${names.join(', ')}. Rename it on GitHub and connect again.`), { auth: true }); }
+    return { data: null, sha: null };
+  }
   if (!r.ok) throw new Error('GitHub error ' + r.status);
   const j = await r.json(); let txt;
   if (j.content) txt = b64d(j.content); else { const b = await gh('/git/blobs/' + j.sha, { accept: 'application/vnd.github.raw+json' }); txt = await b.text(); }
-  const data = JSON.parse(txt); if (!data || !Array.isArray(data.purchases)) throw new Error('The data file on GitHub could not be read.');
+  let data; try { data = JSON.parse(txt); } catch (e) { throw new Error(`${PATH} in the data repository is not a readable data file. Delete it on GitHub and connect again to upload the data from the site.`); }
+  if (!data || !Array.isArray(data.purchases)) throw new Error(`${PATH} in the data repository is not in this site's format. Delete it on GitHub and connect again to upload the data from the site.`);
   data.results = data.results || []; data.isolates = data.isolates || []; data.settings = data.settings || blank().settings; data.log = data.log || [];
   return { data, sha: j.sha };
 }
@@ -587,8 +601,9 @@ function counts() {
   const by = { state: {}, group: {}, sg: {}, prod: {}, soyState: {}, week: {} }, inc = (o, k) => { o[k] = (o[k] || 0) + 1; };
   for (const p of S.data.purchases) {
     const pr = PROD.get(p.product), g = pr ? pr.group : '(unknown product)';
-    inc(by.state, p.state || '(no state)'); inc(by.group, g); inc(by.sg, (p.state || '') + '|' + g); inc(by.prod, p.product);
-    if (pr && pr.base === 'Soy') inc(by.soyState, p.state || '');
+    const st = stateName(p.state);
+    inc(by.state, st || '(no state)'); inc(by.group, g); inc(by.sg, st + '|' + g); inc(by.prod, p.product);
+    if (pr && pr.base === 'Soy') inc(by.soyState, st);
     if (p.week) inc(by.week, +p.week);
   }
   return by;
@@ -645,8 +660,8 @@ function logRows() {
   const q = Q.log.toLowerCase();
   let rows = S.data.purchases.filter(p => {
     const pr = PROD.get(p.product) || {};
-    if (Q.logState && p.state !== Q.logState) return false; if (Q.logGroup && pr.group !== Q.logGroup) return false;
-    return !q || [p.sample, p.product, pr.name, pr.maker, p.retailer, p.city, p.state, p.lot, p.plant, p.by, p.notes].join(' ').toLowerCase().includes(q);
+    if (Q.logState && stateName(p.state) !== Q.logState) return false; if (Q.logGroup && pr.group !== Q.logGroup) return false;
+    return !q || [p.sample, p.product, pr.name, pr.maker, p.retailer, p.city, p.state, stateName(p.state), stateAbbr(stateName(p.state)), p.lot, p.plant, p.by, p.notes].join(' ').toLowerCase().includes(q);
   });
   const [k, dir] = Q.sortLog, val = p => k === '_pname' ? (PROD.get(p.product) || {}).name || '' : k === '_maker' ? (PROD.get(p.product) || {}).maker || '' : p[k] ?? '';
   return rows.sort((a, b) => { const x = val(a), y = val(b); return (isFinite(x) && isFinite(y) && x !== '' && y !== '' ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true })) * dir; });
@@ -655,7 +670,7 @@ function pLog() {
   $('#main').innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:10px"><div><h2 style="margin:0">Purchase Log</h2><div class="muted">One row per container, as in the Purchase Log tab. Click a row to edit it.</div></div>
       <div class="row"><button class="btn pri" data-act="newpurchase">Log a purchase</button><button class="btn" data-act="xlsx">Download (.xlsx)</button></div></div>
     <div class="row" style="margin-bottom:10px"><input id="lq" class="grow" placeholder="Search sample, product, lot, plant, retailer, city, collector…" value="${esc(Q.log)}" style="flex:1;min-width:240px">
-      <select id="lst" style="width:auto"><option value="">All states</option>${[...new Set([...STATES, ...S.data.purchases.map(p => p.state).filter(Boolean)])].map(s => `<option ${Q.logState === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>
+      <select id="lst" style="width:auto"><option value="">All states</option>${[...new Set([...STATES, ...S.data.purchases.map(p => stateName(p.state)).filter(Boolean)])].map(s => `<option ${Q.logState === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>
       <select id="lgr" style="width:auto"><option value="">All manufacturers</option>${GROUPS.map(g => `<option ${Q.logGroup === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select></div>
     <div class="card" style="padding:0;overflow:auto" id="ltab"></div>`;
   fillLog();
@@ -675,7 +690,7 @@ const prodIdOf = v => { const m = /^\s*(P\d{3})\b/i.exec(v || ''); return m ? m[
 function prodCard(id, state) {
   const p = PROD.get(id); if (!id) return '<span class="muted">Pick a product from the list (type a brand or product ID).</span>';
   if (!p) return '<span class="bad">This product ID is not in the product list.</span>';
-  const c = counts(), plan = REF.plan.find(x => x.state === state), bought = c.prod[id] || 0;
+  state = stateName(state); const c = counts(), plan = REF.plan.find(x => x.state === state), bought = c.prod[id] || 0;
   const warn = [p.status === 'Under recall' ? 'This product is under recall (out of study scope).' : '', p.format !== 'Powder' ? 'Not a powder (study scope: powders).' : '', p.base === 'Goat milk' ? 'Goat milk-based (out of study scope).' : ''].filter(Boolean);
   return `<b>${esc(p.name)}</b><div class="muted">${esc(p.maker)} · group ${esc(p.group)} · ${esc(p.base)} · ${esc(p.format)}${p.wic === 'Y' ? ' · <b>WIC contract product</b>' : ''}</div>
     <div>Bought so far: <b>${bought}</b>${p.n ? ` of suggested ${p.n}` : ''}${plan ? ` · ${esc(state)} ${esc(p.group)}: <b>${c.sg[state + '|' + p.group] || 0}</b> of ${plan[p.group] || 0} planned` : ''}</div>${warn.length ? `<div class="bad">${warn.map(esc).join(' ')}</div>` : ''}${p.plants ? `<div class="muted" style="font-size:12.5px">Known plant(s): ${esc(p.plants)}</div>` : ''}`;
@@ -689,7 +704,7 @@ function purchaseForm(p) {
     <div style="grid-column:1/-1"><label class="f">Product (type a brand, name or product ID)</label><input id="p_product" list="dl_prod" value="${esc(pr ? pr.id + ' · ' + pr.name : p.product || '')}" autocomplete="off"><datalist id="dl_prod">${productOptions()}</datalist><div id="p_card" class="pcard"></div></div>
     <div><label class="f">Purchase date</label><input id="p_date" type="date" value="${v('date')}"></div>
     <div><label class="f">Study week${S.data.settings.studyStart ? ' (filled in from the date)' : ''}</label><input id="p_week" type="number" min="1" value="${v('week')}"></div>
-    <div><label class="f">State</label><input id="p_state" list="dl_state" value="${v('state')}"><datalist id="dl_state">${STATES.map(s => `<option value="${esc(s)}">`).join('')}</datalist></div>
+    <div><label class="f">State (full name or two-letter code)</label><input id="p_state" list="dl_state" value="${v('state')}"><datalist id="dl_state">${STATES.map(s => `<option value="${esc(s)}">${esc(stateAbbr(s))}</option><option value="${esc(stateAbbr(s))}">${esc(s)}</option>`).join('')}</datalist></div>
     <div><label class="f">City</label><input id="p_city" value="${v('city')}" list="dl_city"><datalist id="dl_city">${prev('city')}</datalist></div>
     <div><label class="f">Retailer</label><input id="p_retailer" value="${v('retailer')}" list="dl_ret"><datalist id="dl_ret">${prev('retailer')}</datalist></div>
     <div><label class="f">In-store / Online</label><select id="p_channel"><option value=""></option>${['In-store', 'Online'].map(o => `<option ${p.channel === o ? 'selected' : ''}>${o}</option>`).join('')}</select></div>
