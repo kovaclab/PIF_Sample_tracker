@@ -431,6 +431,7 @@ function download(name, data, type) { const a = document.createElement('a'); a.h
    ===================================================================== */
 const SY = { on: false, cfg: null, sha: null, base: null, busy: false, again: false, state: 'local', msg: '', at: null, timer: null };
 const PATH = 'infant-formula-data.json';
+const DEFAULT_REPO = 'kovaclab/PIF_sample_data'; // the lab's private data repository (filled in on the connect form)
 const COLL = ['purchases', 'results', 'isolates'];
 const snap = d => Object.assign(Object.fromEntries(COLL.map(k => [k, new Map((d[k] || []).map(r => [r.id, JSON.stringify(r)]))])), { settings: JSON.stringify(d.settings) });
 function diff() {
@@ -539,7 +540,7 @@ function firstData() {
 function connectDialog(msg) {
   const c = SY.cfg || {};
   modal({ title: 'Connect to the shared data', html: `${msg ? `<p class="bad">${esc(msg)}</p>` : ''}<p class="muted" style="margin-top:0">Purchases and results are kept in a <b>private</b> GitHub repository so everyone on the project sees the same data. You need a GitHub account that was invited to it and an access token. You only do this once on each computer.</p>
-    <label class="f">Private data repository (owner/name)</label><input id="g_repo" placeholder="kovaclab/infant-formula-data" value="${esc(c.owner ? c.owner + '/' + c.repo : '')}">
+    <label class="f">Private data repository (owner/name)</label><input id="g_repo" placeholder="${DEFAULT_REPO}" value="${esc(c.owner ? c.owner + '/' + c.repo : DEFAULT_REPO)}">
     <label class="f" style="margin-top:10px">Access token</label><input id="g_tok" type="password" placeholder="github_pat_…" value="${esc(c.token || '')}">
     <p class="muted" style="font-size:13px">Make a token: GitHub → your picture → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token. Under "Repository access" choose <b>Only select repositories</b> and pick the data repository; under Repository permissions set <b>Contents</b> to <b>Read and write</b>.</p>`,
     actions: [{ label: 'Connect', cls: 'pri', keep: true, fn: async m => {
