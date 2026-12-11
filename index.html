@@ -385,26 +385,27 @@ const purchaseOf = sample => S.data.purchases.find(x => x.sample === sample);
 const resultOf = sample => S.data.results.find(x => x.sample === sample);
 function nextSample() { let mx = 0; for (const r of [...S.data.purchases, ...S.data.results]) { const m = /^S(\d+)$/i.exec(r.sample || ''); if (m) mx = Math.max(mx, +m[1]); } return 'S' + String(mx + 1).padStart(4, '0'); }
 function studyWeek(date) { const s = S.data.settings.studyStart; if (!s || !date) return ''; const d = (new Date(date) - new Date(s)) / 864e5; return d < 0 ? '' : String(Math.floor(d / 7) + 1); }
-/* ----- isolate IDs: every colony described in the results gets its own number (IF0001, IF0002, …), kept for good ----- */
-const ISO_PREFIX = 'IF';
+/* ----- isolate IDs, in the collaborators' naming scheme: sample ID + hyphen + colony number; " MYP" for isolates from MYP plates.
+   e.g. S0001-1, S0001-2, S0001-3 (BCG) and S0001-1 MYP. The name follows the colony's number on the Results page, so it never shifts. ----- */
 const isColony = v => { v = String(v ?? '').trim(); return v !== '' && !/^(none|n\/a|na|-|–)$/i.test(v); };
-const isoNum = i => +(/(\d+)$/.exec(i.iso || '') || [0, 0])[1];
-const isoName = n => ISO_PREFIX + String(n).padStart(4, '0');
+const isoName = i => `${i.sample}-${i.colony}${i.agar === 'MYP' ? ' MYP' : ''}`;
+const sampleNum = s => +(/(\d+)/.exec(s || '') || [0, 0])[1];
+const isoCmp = (a, b) => sampleNum(a.sample) - sampleNum(b.sample) || String(a.sample).localeCompare(String(b.sample)) || (a.agar === b.agar ? 0 : a.agar === 'BCG' ? -1 : 1) || a.colony - b.colony;
 function syncIsolates() { // call after results change: adds isolates for new colonies, updates descriptions, flags removed ones
-  const L = S.data.isolates || (S.data.isolates = []), byKey = new Map(L.map(i => [i.id, i])); let mx = Math.max(0, ...L.map(isoNum)), added = 0;
-  const want = new Set(), rs = [...S.data.results].sort((a, b) => a.sample.localeCompare(b.sample, undefined, { numeric: true }));
-  for (const r of rs) for (const ag of ['BCG', 'MYP']) for (let c = 1; c <= 5; c++) {
+  const L = S.data.isolates || (S.data.isolates = []), byKey = new Map(L.map(i => [i.id, i])); let added = 0;
+  const want = new Set();
+  for (const r of S.data.results) for (const ag of ['BCG', 'MYP']) for (let c = 1; c <= 5; c++) {
     const d = r[ag.toLowerCase() + '_c' + c]; if (!isColony(d)) continue;
     const id = `${r.sample}-${ag}-${c}`; want.add(id); const ex = byKey.get(id);
-    if (!ex) { const n = { id, iso: isoName(++mx), sample: r.sample, agar: ag, colony: c, desc: String(d).trim(), ps: '', arrived: '', notes: '', created: new Date().toISOString(), createdBy: S.user }; L.push(n); byKey.set(id, n); added++; }
+    if (!ex) { const n = { id, sample: r.sample, agar: ag, colony: c, desc: String(d).trim(), ps: '', arrived: '', notes: '', created: new Date().toISOString(), createdBy: S.user }; n.iso = isoName(n); L.push(n); byKey.set(id, n); added++; }
     else { if (ex.desc !== String(d).trim()) ex.desc = String(d).trim(); if (ex.removed) delete ex.removed; }
   }
   for (const i of L) if (!want.has(i.id) && !i.removed) i.removed = true;
+  fixIsolateNumbers();
   return added;
 }
-function fixIsolateNumbers() { // two people may have numbered new colonies at the same time: give the later ones fresh numbers
-  const L = S.data.isolates || [], seen = new Map(); let mx = Math.max(0, ...L.map(isoNum)), n = 0;
-  [...L].sort((a, b) => String(a.created).localeCompare(String(b.created))).forEach(i => { if (seen.has(i.iso)) { i.iso = isoName(++mx); n++; } else seen.set(i.iso, i); });
+function fixIsolateNumbers() { // give every isolate its name in the current scheme (also renames the earlier IF0001-style IDs, kept as old_iso)
+  let n = 0; for (const i of S.data.isolates || []) { const nm = isoName(i); if (i.iso !== nm) { if (i.iso && /^IF\d+$/.test(i.iso) && !i.old_iso) i.old_iso = i.iso; i.iso = nm; n++; } }
   return n;
 }
 function logAdd(action, detail) { S.data.log.push({ t: new Date().toISOString(), user: S.user || '', action, detail }); if (S.data.log.length > 3000) S.data.log = S.data.log.slice(-3000); }
@@ -529,7 +530,7 @@ async function syncPoll() {
     const sha = await ghPeek(); if (sha === SY.sha) { if (SY.state === 'error') diff().any ? syncPush() : setSync('ok'); return; }
     if (diff().any) return syncPush();
     if (modalEl || /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || '')) return;
-    SY.busy = true; const r = await ghRead(); S.data = r.data; SY.sha = r.sha; SY.base = snap(S.data); LS.set('data', S.data); LS.set('basedata', S.data); setSync('ok'); refresh(); toast('Updated with changes other people saved', 3500);
+    SY.busy = true; const r = await ghRead(); S.data = r.data; SY.sha = r.sha; SY.base = snap(S.data); if (fixIsolateNumbers()) setTimeout(() => save('Isolate IDs renamed to the sample-colony scheme'), 0); LS.set('data', S.data); LS.set('basedata', S.data); setSync('ok'); refresh(); toast('Updated with changes other people saved', 3500);
   } catch (e) { setSync('error', e.message); } finally { SY.busy = false; }
 }
 async function syncStart() {
@@ -543,7 +544,9 @@ async function syncStart() {
       if (conf) toast(`${conf} row(s) you changed offline were also changed by someone else: your version was kept`, 6000);
       await syncPush();
     } else { S.data = r.data; SY.sha = r.sha; SY.base = snap(S.data); SY.on = true; LS.set('data', S.data); LS.set('basedata', S.data); LS.set('pending', false); setSync('ok'); SY.at = new Date(); }
-    LS.set('repo', SY.cfg.owner + '/' + SY.cfg.repo); clearInterval(SY.timer); SY.timer = setInterval(syncPoll, 30000); refresh(); if (S.view !== 'welcome' && S.view !== 'readme' && !S.user) askName();
+    LS.set('repo', SY.cfg.owner + '/' + SY.cfg.repo); clearInterval(SY.timer); SY.timer = setInterval(syncPoll, 30000);
+    if (fixIsolateNumbers()) save('Isolate IDs renamed to the sample-colony scheme (e.g. S0001-1, S0001-1 MYP)');
+    refresh(); if (S.view !== 'welcome' && S.view !== 'readme' && !S.user) askName();
   } catch (e) { SY.on = false; setSync('error', e.message); if (e.auth) connectDialog(e.message); }
 }
 function firstData() {
@@ -806,10 +809,10 @@ function saveResult(m, r, isNew) {
 /* ----- isolates ----- */
 const QI = { q: '', show: '', sel: new Set() };
 function pIsolates() {
-  const q = QI.q.toLowerCase(), L = [...(S.data.isolates || [])].sort((a, b) => isoNum(a) - isoNum(b));
-  const rows = L.filter(i => (QI.show === 'removed' ? i.removed : !i.removed) && (!QI.show || QI.show === 'removed' || (QI.show === 'nops' ? !i.ps : QI.show === 'ps' ? !!i.ps : QI.show === 'notsent' ? !!i.ps && !i.exported : QI.show === i.agar)) && (!q || [i.iso, i.sample, i.agar, i.desc, i.ps, i.notes, pname(i.sample)].join(' ').toLowerCase().includes(q)));
+  const q = QI.q.toLowerCase(), L = [...(S.data.isolates || [])].sort(isoCmp);
+  const rows = L.filter(i => (QI.show === 'removed' ? i.removed : !i.removed) && (!QI.show || QI.show === 'removed' || (QI.show === 'nops' ? !i.ps : QI.show === 'ps' ? !!i.ps : QI.show === 'notsent' ? !!i.ps && !i.exported : QI.show === i.agar)) && (!q || [i.iso, i.old_iso, i.sample, i.agar, i.desc, i.ps, i.notes, pname(i.sample)].join(' ').toLowerCase().includes(q)));
   const live = L.filter(i => !i.removed), withPS = live.filter(i => i.ps).length;
-  $('#main').innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:6px"><div><h2 style="margin:0">Isolates</h2><div class="muted">Every colony described on the Results page gets its own isolate ID (${ISO_PREFIX}0001, ${ISO_PREFIX}0002, …) in sample order. The number never changes; add the Penn State PS number when the isolate arrives.</div></div>
+  $('#main').innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:6px"><div><h2 style="margin:0">Isolates</h2><div class="muted">Every colony described on the Results page gets an isolate ID: the sample ID, a hyphen and the colony number (S0001-1, S0001-2…), with “MYP” added for isolates from MYP plates (S0001-1 MYP). Add the Penn State PS number when the isolate arrives.</div></div>
       <div class="row"><button class="btn pri" data-act="assignps">Assign PS numbers${QI.sel.size ? ` (${QI.sel.size})` : ''}</button><button class="btn" data-act="ccexport">Export for the culture collection</button><button class="btn" data-act="xlsx">Download (.xlsx)</button></div></div>
     <div class="kpis">${kp(fmtN(live.length), 'isolates (colonies)')}${kp(fmtN(live.filter(i => i.agar === 'BCG').length), 'from BCG agar')}${kp(fmtN(live.filter(i => i.agar === 'MYP').length), 'from MYP agar')}${kp(`${withPS}<small> / ${live.length}</small>`, 'with a PS number')}${kp(fmtN(new Set(live.map(i => i.sample)).size), 'samples with isolates')}</div>
     <div class="row" style="margin-bottom:10px"><input id="iq" placeholder="Search isolate ID, sample, product, colony description, PS number…" value="${esc(QI.q)}" style="flex:1;min-width:240px">
@@ -832,7 +835,7 @@ function pIsolates() {
 const psNum = v => { const m = /^PS0*(\d+)$/i.exec(String(v || '').trim()); return m ? +m[1] : null; };
 const psName = n => 'PS' + String(n).padStart(5, '0');
 function assignPS() {
-  const L = S.data.isolates.filter(i => !i.removed), pick = (QI.sel.size ? L.filter(i => QI.sel.has(i.id)) : []).sort((a, b) => isoNum(a) - isoNum(b));
+  const L = S.data.isolates.filter(i => !i.removed), pick = (QI.sel.size ? L.filter(i => QI.sel.has(i.id)) : []).sort(isoCmp);
   if (!pick.length) return modal({ title: 'Assign PS numbers', html: '<p>Tick the isolates that have arrived at Penn State first (the boxes at the left of the table), then click <b>Assign PS numbers</b>.</p>' });
   const todo = pick.filter(i => !i.ps), had = pick.length - todo.length, used = Math.max(0, ...S.data.isolates.map(i => psNum(i.ps) || 0));
   const m = modal({ title: `Assign PS numbers to ${todo.length} isolate${todo.length === 1 ? '' : 's'}`, wide: true, html: `${had ? `<p class="muted">${had} ticked isolate${had === 1 ? ' already has' : 's already have'} a PS number and will be left as ${had === 1 ? 'it is' : 'they are'}.</p>` : ''}
@@ -860,8 +863,8 @@ function ccExport() {
       const withB = $('#cc_b', m).checked, rows = [['Isolate', 'Box', 'Alternative name', 'Species', 'Date preserved', 'Preserved by', 'Received from', 'Isolation source', 'Isolation source (specific)', 'Isolation year', 'Notes']];
       pick.sort((a, b) => psNum(a.ps) - psNum(b.ps)).forEach(i => {
         const p = purchaseOf(i.sample) || {}, pr = PROD.get(p.product) || {}, r = resultOf(i.sample) || {};
-        const note = [`USDA NIFA infant formula study: isolate ${i.iso}, sample ${i.sample}, ${i.agar} agar colony ${i.colony}`, i.agar === 'BCG' ? `BCG ${r.bcg_q || ''}` : `MYP ${r.myp_q || ''}`, `Colony: ${i.desc}`, pr.name ? `Product: ${pr.name} (${p.product}, ${pr.maker})` : '', p.lot ? `Lot ${p.lot}` : '', p.plant ? `Plant ${p.plant}` : '', p.exp ? `Exp. ${p.exp}` : '', p.state ? `Bought ${p.date || ''} at ${p.retailer || ''}, ${p.city || ''}, ${p.state}` : '', i.notes].filter(Boolean).join('; ');
-        const row = s => [i.ps + s, Math.ceil(psNum(i.ps) / 50) + s, `${i.iso} · ${i.sample} ${i.agar} colony ${i.colony}`, 'Presumptive B. cereus group', i.arrived || '', S.user || '', 'USDA NIFA infant formula study', 'Infant formula', pr.name || p.product || '', (p.date || '').slice(0, 4), note];
+        const note = [`USDA NIFA infant formula study: isolate ${i.iso} (sample ${i.sample}, ${i.agar} agar colony ${i.colony})`, i.agar === 'BCG' ? `BCG ${r.bcg_q || ''}` : `MYP ${r.myp_q || ''}`, `Colony: ${i.desc}`, pr.name ? `Product: ${pr.name} (${p.product}, ${pr.maker})` : '', p.lot ? `Lot ${p.lot}` : '', p.plant ? `Plant ${p.plant}` : '', p.exp ? `Exp. ${p.exp}` : '', p.state ? `Bought ${p.date || ''} at ${p.retailer || ''}, ${p.city || ''}, ${p.state}` : '', i.notes].filter(Boolean).join('; ');
+        const row = s => [i.ps + s, Math.ceil(psNum(i.ps) / 50) + s, `${i.iso} (${i.agar} agar)`, 'Presumptive B. cereus group', i.arrived || '', S.user || '', 'USDA NIFA infant formula study', 'Infant formula', pr.name || p.product || '', (p.date || '').slice(0, 4), note];
         rows.push(row('A')); if (withB) rows.push(row('B'));
       });
       const wb = XLSX.utils.book_new(), ws = XLSX.utils.aoa_to_sheet(rows); ws['!cols'] = [10, 6, 30, 26, 13, 14, 28, 14, 50, 10, 90].map(w => ({ wch: w }));
@@ -916,7 +919,7 @@ function exportXlsx() {
   const ws1 = XLSX.utils.aoa_to_sheet(log), ws2 = XLSX.utils.aoa_to_sheet(res), ws3 = XLSX.utils.aoa_to_sheet(prod);
   ws2['!merges'] = [{ s: { r: 0, c: 2 }, e: { r: 0, c: 8 } }, { s: { r: 0, c: 9 }, e: { r: 0, c: 15 } }];
   ws1['!cols'] = LOG_COLS.map(([k]) => ({ wch: k === '_pname' ? 50 : k === 'notes' ? 30 : 14 })); ws2['!cols'] = RES_COLS.map(([k]) => ({ wch: /_c\d/.test(k) ? 40 : k === '_pname' ? 45 : 14 }));
-  const iso = [['Isolate ID', 'Sample ID', 'Product name (auto)', 'Agar', 'Colony', 'Morphology description', 'PS number', 'Arrived at Penn State', 'Notes', 'Sent to culture collection', 'Still in results?'], ...[...(S.data.isolates || [])].sort((a, b) => isoNum(a) - isoNum(b)).map(i => [i.iso, i.sample, pname(i.sample), i.agar, i.colony, i.desc, i.ps, i.arrived, i.notes, i.exported || '', i.removed ? 'No (colony removed)' : 'Yes'])];
+  const iso = [['Isolate ID', 'Sample ID', 'Product name (auto)', 'Agar', 'Colony', 'Morphology description', 'PS number', 'Arrived at Penn State', 'Notes', 'Sent to culture collection', 'Still in results?'], ...[...(S.data.isolates || [])].sort(isoCmp).map(i => [i.iso, i.sample, pname(i.sample), i.agar, i.colony, i.desc, i.ps, i.arrived, i.notes, i.exported || '', i.removed ? 'No (colony removed)' : 'Yes'])];
   const ws4 = XLSX.utils.aoa_to_sheet(iso); ws4['!cols'] = [10, 10, 45, 6, 7, 60, 12, 12, 25, 12].map(w => ({ wch: w }));
   XLSX.utils.book_append_sheet(wb, ws1, 'Purchase Log'); XLSX.utils.book_append_sheet(wb, ws2, 'Results'); XLSX.utils.book_append_sheet(wb, ws4, 'Isolates'); XLSX.utils.book_append_sheet(wb, ws3, 'Products');
   XLSX.writeFile(wb, `infant_formula_tracker_${ts()}.xlsx`);
